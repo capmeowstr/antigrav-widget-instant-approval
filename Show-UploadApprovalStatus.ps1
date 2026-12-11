@@ -57,21 +57,24 @@ try {
     [xml] $layout = @'
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="Anti-Gravity Approval" Width="276" Height="63"
+        Title="Anti-Gravity Approval" Width="292" Height="63"
         WindowStyle="None" ResizeMode="NoResize" ShowInTaskbar="True"
         ShowActivated="False" Topmost="True" WindowStartupLocation="Manual"
-        AllowsTransparency="True" Background="Transparent" FontFamily="Segoe UI">
+        AllowsTransparency="True" Background="Transparent" FontFamily="Segoe UI"
+        UseLayoutRounding="True">
     <Border Background="#FCFDFE" BorderBrush="#BAC6D0" BorderThickness="1"
             CornerRadius="12" Padding="13,8,8,8">
         <Grid>
             <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="18"/>
+                <ColumnDefinition x:Name="LogoColumn" Width="34"/>
                 <ColumnDefinition Width="*"/>
                 <ColumnDefinition Width="66"/>
                 <ColumnDefinition Width="25"/>
             </Grid.ColumnDefinitions>
-            <Ellipse x:Name="StatusDot" Width="9" Height="9" Fill="#64748B"
-                     HorizontalAlignment="Left" VerticalAlignment="Center"/>
+            <Image x:Name="ProductLogo" Width="24" Height="24" Stretch="Uniform"
+                   HorizontalAlignment="Left" VerticalAlignment="Center"
+                   RenderOptions.BitmapScalingMode="HighQuality"
+                   AutomationProperties.Name="Antigravity logo"/>
             <StackPanel Grid.Column="1" VerticalAlignment="Center">
                 <TextBlock Text="Anti-Gravity Approval" Foreground="#0F172A" FontSize="13"
                            FontWeight="SemiBold"/>
@@ -110,9 +113,21 @@ try {
     try { $window = [System.Windows.Markup.XamlReader]::Load($reader) }
     finally { $reader.Close() }
 
+    $logoPath = Join-Path $PSScriptRoot 'assets\antigravity-logo.png'
+    if (Test-Path -LiteralPath $logoPath -PathType Leaf) {
+        $logo = [System.Windows.Media.Imaging.BitmapImage]::new()
+        $logo.BeginInit()
+        $logo.CacheOption = [System.Windows.Media.Imaging.BitmapCacheOption]::OnLoad
+        $logo.UriSource = [Uri]::new($logoPath, [UriKind]::Absolute)
+        $logo.EndInit()
+        $logo.Freeze()
+        $window.FindName('ProductLogo').Source = $logo
+    } else {
+        $window.FindName('LogoColumn').Width = [System.Windows.GridLength]::new(0)
+    }
+
     $toggleButton = $window.FindName('ToggleButton')
     $actionMessage = $window.FindName('ActionMessage')
-    $statusDot = $window.FindName('StatusDot')
     $closeButton = $window.FindName('CloseButton')
     $onBrush = [System.Windows.Media.BrushConverter]::new().ConvertFromString('#16804A')
     $offBrush = [System.Windows.Media.BrushConverter]::new().ConvertFromString('#64748B')
@@ -136,11 +151,10 @@ try {
         $toggleButton.Content = $label
         $toggleButton.Background = $color
         $toggleButton.IsEnabled = -not $transition.Target -and $status -ne 'UNAVAILABLE'
-        $toggleButton.ToolTip = if ($status -eq 'ON') { 'Turn upload approvals off' }
-            elseif ($status -eq 'OFF') { 'Turn upload approvals on for 60 minutes' }
+        $toggleButton.ToolTip = if ($status -eq 'ON') { 'Stop automatic chat approvals' }
+            elseif ($status -eq 'OFF') { 'Automatically approve Yes in all open chats for 60 minutes' }
             else { 'Watcher status unavailable' }
         [System.Windows.Automation.AutomationProperties]::SetName($toggleButton, $toggleButton.ToolTip)
-        $statusDot.Fill = $color
         $actionMessage.Text = $transition.Message
         $actionMessage.Visibility = if ($transition.Message) { 'Visible' } else { 'Collapsed' }
         $window.Title = "Anti-Gravity Approval - $status"

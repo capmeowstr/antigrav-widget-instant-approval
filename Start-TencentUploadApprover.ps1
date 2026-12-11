@@ -34,130 +34,78 @@ if ($Stop) {
     return
 }
 
-$uuidPattern = '[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}'
-if ($SelfTest) {
-    $projectName = 'Project: fixture'
-    $projectId = '00000000-0000-0000-0000-000000000001'
-} else {
-    $configPath = Join-Path $PSScriptRoot 'approval.config.json'
-    if (-not (Test-Path -LiteralPath $configPath -PathType Leaf)) {
-        throw 'Copy approval.config.example.json to approval.config.json and set projectName to your Antigravity project name.'
-    }
-    $config = Get-Content -LiteralPath $configPath -Raw -Encoding UTF8 | ConvertFrom-Json
-    $name = [string] $config.projectName
-    $projectId = [string] $config.projectId
-    if ([string]::IsNullOrWhiteSpace($name) -or $name -ceq 'your-project') {
-        throw 'Set projectName in approval.config.json to your Antigravity project name.'
-    }
-    if ($projectId -and $projectId -notmatch ('\A' + $uuidPattern + '\z')) {
-        throw 'Set projectId to a project UUID or leave it empty.'
-    }
-    $projectName = "Project: $name"
-}
-$uploadRules = @{
-    'Tencent 3D Mesh Generator' = @{
-        Origin = 'https://3d.hunyuan.tencent.com'
-        Destination = 'https://3d.hunyuan.tencent.com/studio/creation/model/high'
-    }
-    'Etsy Draft Stager' = @{
-        Origin = 'https://www.etsy.com'
-        Destination = 'https://www.etsy.com/your/shops/me/listing-editor/create'
-        AllowFragment = $true
-    }
-}
 $manualFilePattern = '\A[a-zA-Z0-9][a-zA-Z0-9_.-]*\z'
-$fileToken = '"([^<>:"/\\|?*\x00-\x1f]+)"'
+$optionPattern = [regex] '\A(?<group>ask-opt-.+)-(?:[1-9][0-9]*|__write_in__)\z'
+$yesPattern = '(?i)\A\s*(?:[0-9]+[.)]?\s+)?yes\b'
+$submitNames = @('Submit', ('Submit ' + [char]0x21B5), ('Submit' + [char]0x21B5))
+$submitPattern = '\ASubmit(?:\s*' + [char]0x21B5 + ')?\z'
 
-function Test-UploadProject([string] $Address, [string] $PinnedProjectId = $projectId) {
-    $match = [regex]::Match($Address, ('\Ahttps://127\.0\.0\.1:[0-9]+/\?project=(' + $uuidPattern + ')\z'),
-        [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
-    return $match.Success -and (-not $PinnedProjectId -or $match.Groups[1].Value -eq $PinnedProjectId)
+function Find-CardControls($Items, [string] $Group) {
+    $options = @($Items | Where-Object { $_.Current.ControlType -eq $type::RadioButton -and
+        $optionPattern.IsMatch($_.Current.AutomationId) })
+    $otherOptions = @($options | Where-Object {
+        $optionPattern.Match($_.Current.AutomationId).Groups['group'].Value -cne $Group
+    })
+    if ($otherOptions.Count) { return @{ IsBoundary = $true } }
+
+    $yesOptions = @($options | Where-Object { $_.Current.IsEnabled -and
+        -not $_.Current.IsOffscreen -and $_.Current.Name -match $yesPattern })
+    $buttons = @($Items | Where-Object { $_.Current.ControlType -eq $type::Button -and
+        -not $_.Current.IsOffscreen })
+    $submit = @($buttons | Where-Object { $_.Current.Name -cmatch $submitPattern })
+    if ($yesOptions.Count -eq 0 -or $submit.Count -eq 0) { return }
+    if ($submit.Count -gt 1) { return @{ IsBoundary = $true } }
+
+    # A second option or the card's Skip button distinguishes the form from a nearby Submit button.
+    if ($options.Count -lt 2 -and -not ($buttons | Where-Object { $_.Current.Name -ceq 'Skip' })) { return }
+
+    $yes = $yesOptions | Where-Object { $_.Current.Name -match '\A\s*(?:[0-9]+[.)]?\s+)?Yes, allow this time\s*\z' } |
+        Select-Object -First 1
+    if (-not $yes) { $yes = $yesOptions[0] }
+    return @{ Yes = $yes; Submit = $submit[0] }
 }
 
-function Get-UploadRequest([string] $Question, [string[]] $Labels, [string] $Agent) {
-    $rule = $uploadRules[$Agent]
-    if (-not $rule) { return }
-    $questionPattern = "\AAllow upload ($fileToken(?:, $fileToken)*) to " +
-        [regex]::Escape($rule.Origin) + '\?\z'
-    $match = [regex]::Match($Question, $questionPattern)
-    if (-not $match.Success) { return }
+function Get-RequestedUploadFiles([string[]] $Labels) {
+    $fileToken = '"([^<>:"/\\|?*\x00-\x1f]+)"'
+    $questions = @($Labels | Where-Object {
+        $_ -cmatch ('\AAllow upload ' + $fileToken + '(?:, ' + $fileToken + ')* to https?://\S+\?\z')
+    } | Select-Object -Unique)
+    if ($questions.Count -ne 1) { return }
 
-    $files = @([regex]::Matches($match.Groups[1].Value, $fileToken) | ForEach-Object { $_.Groups[1].Value })
-    if ($files -contains '.' -or $files -contains '..') { return }
+    $files = @([regex]::Matches($questions[0], $fileToken) | ForEach-Object { $_.Groups[1].Value })
     $label = if ($files.Count -eq 1) { 'File' } else { 'Files' }
-    $detailsPrefix = '{0}: {1} To: ' -f $label, ($files -join ', ')
-    $destinationPattern = '\A' + [regex]::Escape($rule.Destination)
-    if ($rule.AllowFragment) { $destinationPattern += '(?:#[A-Za-z0-9_-]+)?' }
-    $destinationPattern += '\z'
-
-    $destinations = @($Labels |
-        Where-Object { $_.StartsWith($detailsPrefix, [StringComparison]::Ordinal) } |
-        ForEach-Object { $_.Substring($detailsPrefix.Length) } |
-        Where-Object { $_ -cmatch $destinationPattern } |
-        Select-Object -Unique)
-    if ($destinations.Count -eq 1) {
-        return [pscustomobject]@{ Files = $files; Destination = $destinations[0] }
-    }
+    $prefix = '{0}: {1} To: ' -f $label, ($files -join ', ')
+    if ($Labels | Where-Object { $_.StartsWith($prefix, [StringComparison]::Ordinal) }) { return $files }
 }
 
-if ($SelfTest) {
-    if ($Approve -or $Background -or $FileName.Count) { throw '-SelfTest only runs the built-in checks.' }
-    $otherProject = 'https://127.0.0.1:60001/?project=00000000-0000-0000-0000-000000000002'
-    if (-not (Test-UploadProject "https://127.0.0.1:60001/?project=$projectId") -or
-        -not (Test-UploadProject "https://127.0.0.1:60002/?project=$projectId") -or
-        (Test-UploadProject $otherProject) -or
-        -not (Test-UploadProject $otherProject '') -or
-        (Test-UploadProject 'https://127.0.0.1:60001/?project=another-project' '') -or
-        (Test-UploadProject "https://example.invalid/?project=$projectId")) {
-        throw 'Antigravity project scope self-test failed.'
+function Find-StandaloneUploadControls($Items) {
+    $visible = @($Items | Where-Object { -not $_.Current.IsOffscreen })
+    $buttons = @($visible | Where-Object { $_.Current.ControlType -eq $type::Button })
+    $submit = @($buttons | Where-Object { $_.Current.Name -cmatch $submitPattern })
+    $decline = @($buttons | Where-Object { $_.Current.Name -ceq 'Decline' })
+    if ($submit.Count -gt 1 -or $decline.Count -gt 1 -or
+        ($visible | Where-Object { $_.Current.ControlType -eq $type::RadioButton })) {
+        return @{ IsBoundary = $true }
     }
-    $etsyAgent = 'Etsy Draft Stager'
-    $galleryQuestion = 'Allow upload "02_spec_card.png", "03_angle_side.png", "04_angle_back.png", "05_angle_top.png" to https://www.etsy.com?'
-    $galleryDetails = 'Files: 02_spec_card.png, 03_angle_side.png, 04_angle_back.png, 05_angle_top.png To: https://www.etsy.com/your/shops/me/listing-editor/create#media'
-    $gallery = Get-UploadRequest $galleryQuestion @($galleryDetails) $etsyAgent
-    if (($gallery.Files -join ', ') -cne '02_spec_card.png, 03_angle_side.png, 04_angle_back.png, 05_angle_top.png' -or
-        (Get-UploadRequest $galleryQuestion @($galleryDetails.Replace('04_angle_back.png, ', '')) $etsyAgent)) {
-        throw 'The Etsy gallery upload card should be recognized.'
-    }
-    $videoQuestion = 'Allow upload "turntable_360.mp4" to https://www.etsy.com?'
-    $videoDetails = 'File: turntable_360.mp4 To: https://www.etsy.com/your/shops/me/listing-editor/create#media'
-    $assetNames = @('turntable_360.mp4', 'Delivery Guide.pdf', 'models, STL.zip', 'readme')
-    foreach ($assetName in $assetNames) {
-        $assetQuestion = $videoQuestion.Replace('turntable_360.mp4', $assetName)
-        $assetDetails = $videoDetails.Replace('turntable_360.mp4', $assetName).Replace('#media', '#digital-files')
-        $asset = Get-UploadRequest $assetQuestion @($assetDetails) $etsyAgent
-        if ($asset.Files.Count -ne 1 -or $asset.Files[0] -cne $assetName) {
-            throw 'Etsy single-file upload with an arbitrary extension should be recognized.'
-        }
-    }
-    if ((Get-UploadRequest $videoQuestion @($videoDetails.Replace('/create#media', '/publish')) $etsyAgent) -or
-        (Get-UploadRequest $videoQuestion @($videoDetails) 'Tencent 3D Mesh Generator') -or
-        (Get-UploadRequest 'Publish the listing?' @($videoDetails) $etsyAgent)) {
-        throw 'Etsy draft upload scope self-test failed.'
-    }
-    $tencentAgent = 'Tencent 3D Mesh Generator'
-    $origin = $uploadRules[$tencentAgent].Origin
-    $destination = $uploadRules[$tencentAgent].Destination
-    $name = 'side_slot_phone_charging_stand.png'
-    $question = 'Allow upload "{0}" to {1}?' -f $name, $origin
-    $details = "File: $name To: $destination"
-    if ((Get-UploadRequest $question @($details) $tencentAgent).Files[0] -cne $name -or
-        (Get-UploadRequest ($question.Replace($origin, "$origin.invalid")) @($details) $tencentAgent) -or
-        (Get-UploadRequest $question @("$details/other") $tencentAgent) -or
-        (Get-UploadRequest $question @($details.Replace($name, 'other.png')) $tencentAgent) -or
-        (Get-UploadRequest 'Allow running a command?' @($details) $tencentAgent) -or
-        (Get-UploadRequest $question @() $tencentAgent) -or
-        (Get-UploadRequest ($question.Replace($name, "../$name")) @($details.Replace($name, "../$name")) $tencentAgent) -or
-        "../$name" -cmatch $manualFilePattern -or '*.png' -cmatch $manualFilePattern) {
-        throw 'Approval matching self-test failed.'
-    }
-    Write-Output 'Passed: project scope, single-file and multi-file uploads, arbitrary extensions, wrong destinations, publishing and unrelated prompts.'
-    return
+    if ($buttons.Count -ne 2 -or $submit.Count -ne 1 -or $decline.Count -ne 1 -or
+        -not $submit[0].Current.IsEnabled -or -not $decline[0].Current.IsEnabled) { return }
+
+    $labels = @($visible | Where-Object { $_.Current.ControlType -eq $type::Text } |
+        ForEach-Object { ($_.Current.Name -replace '\s*[\r\n]+\s*', ' ').Trim() } |
+        Where-Object { $_ -and $_ -cne 'Decline' -and $_ -cnotmatch $submitPattern } |
+        Select-Object -Unique)
+    $carousell = 'https://(?:www\.)?carousell\.sg'
+    $question = @($labels | Where-Object { $_ -cmatch ('\AAllow upload .* to ' + $carousell + '/?\?\z') })
+    $details = @($labels | Where-Object { $_ -cmatch ('\AFiles?: .* To: ' + $carousell + '(?:/\S*)?\z') })
+    if ($labels.Count -ne 2 -or $question.Count -ne 1 -or $details.Count -ne 1) { return }
+
+    $files = @(Get-RequestedUploadFiles $labels)
+    if (-not $files.Count) { return }
+    return @{ Submit = $submit[0]; Files = $files; Question = $question[0]; Details = $details[0] }
 }
 
 $restrictFiles = $FileName.Count -gt 0
 $pending = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
-$submitted = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
 foreach ($name in ($FileName -split ',')) {
     if ($name -cnotmatch $manualFilePattern) { throw 'Specify exact basenames without paths or wildcards.' }
     [void] $pending.Add($name)
@@ -191,123 +139,256 @@ if ($Background) {
 }
 
 Add-Type -AssemblyName UIAutomationClient
-Add-Type -AssemblyName WindowsBase
-$nativeWindowApi = [System.Windows.DependencyObject].Assembly.GetType('MS.Win32.UnsafeNativeMethods', $true)
-$foregroundWindowMethod = $nativeWindowApi.GetMethod('GetForegroundWindow',
-    [System.Reflection.BindingFlags] 'Static,Public,NonPublic')
-if (-not $foregroundWindowMethod) { throw 'The Windows foreground-window check is unavailable.' }
+Add-Type -AssemblyName UIAutomationTypes
+$element = [System.Windows.Automation.AutomationElement]
+$type = [System.Windows.Automation.ControlType]
 
-function Get-AntigravityWindow {
+if ($SelfTest) {
+    if ($Approve -or $Background -or $FileName.Count) { throw '-SelfTest only runs the built-in checks.' }
+
+    function New-TestControl($ControlType, [string] $Name, [string] $Id = '', [bool] $Enabled = $true,
+        [bool] $Offscreen = $false) {
+        [pscustomobject]@{ Current = [pscustomobject]@{
+            ControlType = $ControlType
+            Name = $Name
+            AutomationId = $Id
+            IsEnabled = $Enabled
+            IsOffscreen = $Offscreen
+        } }
+    }
+
+    $submit = New-TestControl $type::Button ('Submit ' + [char]0x21B5)
+    $skip = New-TestControl $type::Button 'Skip'
+    $no = New-TestControl $type::RadioButton '2 No (tell the agent what to do instead)' 'ask-opt-carousell-__write_in__'
+    $yes = New-TestControl $type::RadioButton '1 Yes, allow this time' 'ask-opt-carousell-1'
+    $carousell = Find-CardControls @($yes, $no, $skip, $submit) 'ask-opt-carousell'
+    if ($carousell.Yes -ne $yes -or $carousell.Submit -ne $submit) { throw 'Carousell card should match.' }
+
+    $yesSecond = New-TestControl $type::RadioButton '2 Yes' 'ask-opt-command-2'
+    $noFirst = New-TestControl $type::RadioButton '1 No' 'ask-opt-command-1'
+    $command = Find-CardControls @($noFirst, $yesSecond, $submit) 'ask-opt-command'
+    if ($command.Yes -ne $yesSecond) { throw 'A Yes option in the second position should match.' }
+
+    $yesAlways = New-TestControl $type::RadioButton '3 Yes, always allow' 'ask-opt-carousell-3'
+    $alternative = Find-CardControls @($yesAlways, $yes, $no, $submit) 'ask-opt-carousell'
+    if ($alternative.Yes -ne $yes) { throw 'The one-time Yes should take precedence.' }
+
+    $text = New-TestControl $type::Text 'Yes, allow this time'
+    $yesterday = New-TestControl $type::RadioButton 'Yesterday' 'ask-opt-carousell-1'
+    $hidden = New-TestControl $type::RadioButton 'Yes' 'ask-opt-carousell-1' $true $true
+    $disabled = New-TestControl $type::RadioButton 'Yes' 'ask-opt-carousell-1' $false
+    $unrelated = New-TestControl $type::RadioButton 'Yes' 'preferences-1'
+    foreach ($other in @($text, $yesterday, $hidden, $disabled, $unrelated)) {
+        if (Find-CardControls @($other, $no, $skip, $submit) 'ask-opt-carousell') {
+            throw "The card should not match option '$($other.Current.Name)' with ID '$($other.Current.AutomationId)'."
+        }
+    }
+    if ((Find-CardControls @($yes, $submit) 'ask-opt-carousell') -or
+        (Find-CardControls @($yes, $no, $skip) 'ask-opt-carousell') -or
+        (Find-CardControls @($yes, $no, $yesSecond, $submit) 'ask-opt-carousell').Yes -or
+        (Find-CardControls @($yes, $no, $submit, $submit) 'ask-opt-carousell').Yes) {
+        throw 'A missing or unrelated Submit button should not match.'
+    }
+
+    $question = 'Allow upload "01_example.png", "02_cover.png" to https://www.carousell.sg?'
+    $details = 'Files: 01_example.png, 02_cover.png To: https://www.carousell.sg/sell/123/'
+    $files = @(Get-RequestedUploadFiles @($question, $details))
+    if (($files -join ', ') -cne '01_example.png, 02_cover.png' -or
+        (Get-RequestedUploadFiles @($question, $details.Replace('02_cover.png', 'another.png')))) {
+        throw 'The optional exact file filter should only read confirmed filenames.'
+    }
+
+    $plainSubmit = New-TestControl $type::Button 'Submit'
+    $decline = New-TestControl $type::Button 'Decline'
+    $uploadQuestion = New-TestControl $type::Text $question
+    $uploadDetails = New-TestControl $type::Text $details
+    $standaloneItems = @($plainSubmit, $decline, $uploadQuestion, $uploadDetails)
+    $standalone = Find-StandaloneUploadControls $standaloneItems
+    if ($standalone.Submit -ne $plainSubmit -or ($standalone.Files -join ', ') -cne ($files -join ', ')) {
+        throw 'A standalone Carousell upload should match and retain its filenames.'
+    }
+    $sqlWarning = New-TestControl $type::Text 'This SQL includes destructive operations (DROP, DELETE, TRUNCATE or UPDATE without WHERE).'
+    $wrongDomain = New-TestControl $type::Text ($details.Replace('carousell.sg', 'carousell.sg.example.com'))
+    $disabledSubmit = New-TestControl $type::Button 'Submit' '' $false
+    if ((Find-StandaloneUploadControls @($plainSubmit, $decline, $sqlWarning)) -or
+        (Find-StandaloneUploadControls ($standaloneItems + $sqlWarning)) -or
+        (Find-StandaloneUploadControls @($plainSubmit, $decline, $uploadQuestion, $wrongDomain)) -or
+        (Find-StandaloneUploadControls @($disabledSubmit, $decline, $uploadQuestion, $uploadDetails)) -or
+        (Find-StandaloneUploadControls ($standaloneItems + $submit)).Submit -or
+        (Find-StandaloneUploadControls ($standaloneItems + $yes)).Submit) {
+        throw 'A destructive, unrelated, disabled, ambiguous, or radio-option card should not match as a standalone upload.'
+    }
+
+    Write-Output 'Passed: Yes/Submit cards, optional file filtering, standalone Carousell uploads, and rejection of standalone destructive or ambiguous cards.'
+    return
+}
+
+$scope = [System.Windows.Automation.TreeScope]::Descendants
+$radioCondition = [System.Windows.Automation.PropertyCondition]::new(
+    $element::ControlTypeProperty, $type::RadioButton)
+$cardCondition = [System.Windows.Automation.OrCondition]::new(
+    $radioCondition,
+    [System.Windows.Automation.PropertyCondition]::new($element::ControlTypeProperty, $type::Button),
+    [System.Windows.Automation.PropertyCondition]::new($element::ControlTypeProperty, $type::Text))
+$submitNameConditions = [System.Windows.Automation.Condition[]] @($submitNames | ForEach-Object {
+    [System.Windows.Automation.PropertyCondition]::new($element::NameProperty, $_)
+})
+$submitCondition = [System.Windows.Automation.AndCondition]::new(
+    [System.Windows.Automation.PropertyCondition]::new($element::ControlTypeProperty, $type::Button),
+    [System.Windows.Automation.OrCondition]::new($submitNameConditions))
+
+function Get-AntigravityWindows {
     $expectedPath = Join-Path $env:LOCALAPPDATA 'Programs\antigravity\Antigravity.exe'
-    $windows = @(Get-Process -Name Antigravity -ErrorAction SilentlyContinue |
-        Where-Object { $_.MainWindowHandle -ne [IntPtr]::Zero -and $_.Path -eq $expectedPath })
-    if ($windows.Count -eq 1) {
-        return [System.Windows.Automation.AutomationElement]::FromHandle($windows[0].MainWindowHandle)
+    $processes = @(Get-Process -Name Antigravity -ErrorAction SilentlyContinue |
+        Where-Object { $_.Path -eq $expectedPath })
+    if (-not $processes.Count) { return }
+
+    $processIds = @($processes.Id)
+    $seen = [System.Collections.Generic.HashSet[IntPtr]]::new()
+    foreach ($process in $processes) {
+        $handle = $process.MainWindowHandle
+        if ($handle -ne [IntPtr]::Zero -and $seen.Add($handle)) {
+            $element::FromHandle($handle)
+        }
+    }
+    # Antigravity can open additional chat windows under the same process.
+    $root = $element::RootElement
+    $any = [System.Windows.Automation.Condition]::TrueCondition
+    foreach ($window in $root.FindAll([System.Windows.Automation.TreeScope]::Children, $any)) {
+        if ($window.Current.ProcessId -notin $processIds) { continue }
+        $handle = [IntPtr] $window.Current.NativeWindowHandle
+        if ($handle -ne [IntPtr]::Zero -and $seen.Add($handle)) { $window }
     }
 }
 
-function Find-UploadCard($Window) {
-    $scope = [System.Windows.Automation.TreeScope]::Descendants
-    $element = [System.Windows.Automation.AutomationElement]
-    $type = [System.Windows.Automation.ControlType]
-    # The active project breadcrumb is independent of the chat's title.
-    $breadcrumbCondition = [System.Windows.Automation.AndCondition]::new(
-        [System.Windows.Automation.PropertyCondition]::new($element::NameProperty, $projectName),
-        [System.Windows.Automation.PropertyCondition]::new($element::ControlTypeProperty, $type::Hyperlink))
-    $breadcrumbs = $Window.FindAll($scope, $breadcrumbCondition)
-    if ($breadcrumbs.Count -ne 1) { return }
-    $projectAddress = $breadcrumbs[0].GetCurrentPropertyValue([System.Windows.Automation.ValuePattern]::ValueProperty, $true)
-    if (-not (Test-UploadProject $projectAddress)) { return }
+function Find-ConfirmationCards($Window, [string] $OnlyGroup = '') {
+    $seen = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    $windowHandle = $Window.Current.NativeWindowHandle
+    foreach ($option in $Window.FindAll($scope, $radioCondition)) {
+        if ($option.Current.IsOffscreen -or -not $option.Current.IsEnabled -or
+            $option.Current.Name -notmatch $yesPattern) { continue }
+        $group = $optionPattern.Match($option.Current.AutomationId).Groups['group'].Value
+        if (-not $group -or ($OnlyGroup -and $group -cne $OnlyGroup) -or -not $seen.Add($group)) { continue }
 
-    $radioCondition = [System.Windows.Automation.PropertyCondition]::new(
-        $element::ControlTypeProperty, $type::RadioButton)
-    $choices = @($Window.FindAll($scope, $radioCondition) | Where-Object {
-        $_.Current.ControlType -eq $type::RadioButton -and
-        $_.Current.Name -cmatch '^(1\s+)?Yes, allow this time$' -and
-        $_.Current.AutomationId -cmatch '^ask-opt-.*-1$'
-    })
-    if ($choices.Count -ne 1) { return }
+        $walker = [System.Windows.Automation.TreeWalker]::RawViewWalker
+        for ($parent = $walker.GetParent($option);
+            $parent -and -not [System.Windows.Automation.Automation]::Compare($parent, $Window);
+            $parent = $walker.GetParent($parent)) {
+            $items = $parent.FindAll($scope, $cardCondition)
+            $controls = Find-CardControls $items $group
+            if (-not $controls) { continue }
+            if ($controls.IsBoundary) { break }
 
-    $yes = $choices[0]
-    $optionId = $yes.Current.AutomationId
-    $noId = $optionId.Substring(0, $optionId.Length - 1) + '__write_in__'
-    $cardCondition = [System.Windows.Automation.OrCondition]::new(
-        $radioCondition,
-        [System.Windows.Automation.PropertyCondition]::new($element::ControlTypeProperty, $type::Text),
-        [System.Windows.Automation.PropertyCondition]::new($element::ControlTypeProperty, $type::Button))
-    $container = $yes
-    for ($depth = 0; $depth -lt 7; $depth++) {
-        $container = [System.Windows.Automation.TreeWalker]::RawViewWalker.GetParent($container)
-        if ($null -eq $container -or [System.Windows.Automation.Automation]::Compare($container, $Window)) { return }
-
-        $items = $container.FindAll($scope, $cardCondition)
-        $no = @($items | Where-Object {
-            $_.Current.ControlType -eq $type::RadioButton -and $_.Current.AutomationId -ceq $noId
-        })
-        if ($no.Count -ne 1) { continue }
-        $labels = @($items | Where-Object { $_.Current.ControlType -eq $type::Text } |
-            ForEach-Object { ($_.Current.Name -replace '\s*[\r\n]+\s*', ' ').Trim() })
-        $questions = @($labels | Where-Object { $_ -clike 'Allow upload "*' } | Select-Object -Unique)
-        $buttons = @($items | Where-Object {
-            $_.Current.ControlType -eq $type::Button -and
-            ($_.Current.Name -ceq 'Submit' -or $_.Current.Name -ceq ('Submit ' + [char] 0x21B5))
-        })
-        if ($questions.Count -ne 1 -or $buttons.Count -ne 1) { continue }
-
-        foreach ($agent in $uploadRules.Keys) {
-            $upload = Get-UploadRequest $questions[0] $labels $agent
-            if (-not $upload) { continue }
-            if ($restrictFiles -and @($upload.Files | Where-Object { -not $pending.Contains($_) }).Count) { continue }
-            $approvalKey = "$optionId|$($upload.Destination)|$($upload.Files -join '|')"
-            if ($submitted.Contains($approvalKey)) { return }
-            $agentCondition = [System.Windows.Automation.OrCondition]::new(
-                [System.Windows.Automation.PropertyCondition]::new($element::NameProperty, $agent),
-                [System.Windows.Automation.PropertyCondition]::new($element::NameProperty, "Open Subagent: $agent"))
-            if (-not $Window.FindFirst($scope, $agentCondition)) { return }
-            return [pscustomobject]@{
-                Files = $upload.Files
-                Destination = $upload.Destination
-                Key = $approvalKey
-                Yes = $yes
-                Submit = $buttons[0]
+            $files = @()
+            if ($restrictFiles) {
+                $labels = @($items | Where-Object { $_.Current.ControlType -eq $type::Text } |
+                    ForEach-Object { ($_.Current.Name -replace '\s*[\r\n]+\s*', ' ').Trim() })
+                $files = @(Get-RequestedUploadFiles $labels)
+                if (-not $files.Count -or @($files | Where-Object { -not $pending.Contains($_) }).Count) { break }
             }
+
+            [pscustomobject]@{
+                Group = $group
+                Key = "$windowHandle/$group"
+                Files = $files
+                Yes = $controls.Yes
+                Submit = $controls.Submit
+            }
+            break
         }
-        return
     }
 }
 
 function Get-ControlPatterns($Card) {
     $selection = $null
     $submission = $null
-    if ($Card.Yes.Current.IsEnabled -and
-        $Card.Yes.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern, [ref] $selection) -and
+    if ((-not $Card.Yes -or $Card.Yes.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern, [ref] $selection)) -and
         $Card.Submit.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref] $submission)) {
         return [pscustomobject]@{ Selection = $selection; Submission = $submission }
     }
 }
 
-function Get-ForegroundWindowHandle {
-    # UI Automation focus can change while the operating system's foreground window stays put.
-    return [IntPtr] $foregroundWindowMethod.Invoke($null, $null)
+function Get-StandaloneUploadCard($Window, $Submit) {
+    if ($Submit.Current.IsOffscreen -or -not $Submit.Current.IsEnabled) { return }
+    $walker = [System.Windows.Automation.TreeWalker]::RawViewWalker
+    for ($parent = $walker.GetParent($Submit);
+        $parent -and -not [System.Windows.Automation.Automation]::Compare($parent, $Window);
+        $parent = $walker.GetParent($parent)) {
+        $controls = Find-StandaloneUploadControls $parent.FindAll($scope, $cardCondition)
+        if (-not $controls) { continue }
+        if ($controls.IsBoundary -or -not [System.Windows.Automation.Automation]::Compare($controls.Submit, $Submit)) { return }
+        if ($restrictFiles -and ($controls.Files | Where-Object { -not $pending.Contains($_) })) { return }
+
+        $runtimeId = $Submit.GetRuntimeId() -join '.'
+        $key = "$($Window.Current.NativeWindowHandle)/upload/$runtimeId`n$($controls.Question)`n$($controls.Details)"
+        return [pscustomobject]@{
+            Key = $key
+            Files = $controls.Files
+            Yes = $null
+            Submit = $Submit
+        }
+    }
+}
+
+function Find-ActionableCards($Window) {
+    Find-ConfirmationCards $Window
+    foreach ($submit in $Window.FindAll($scope, $submitCondition)) {
+        Get-StandaloneUploadCard $Window $submit
+    }
+}
+
+function Submit-ConfirmationCard($Window, $Card) {
+    if (-not $Card.Yes) {
+        $latest = Get-StandaloneUploadCard $Window $Card.Submit
+        if (-not $latest -or $latest.Key -cne $Card.Key) { return }
+        $patterns = Get-ControlPatterns $latest
+        if (-not $patterns -or $stopSignal.WaitOne(0) -or $clock.Elapsed.TotalMinutes -ge $Minutes) { return }
+
+        $patterns.Submission.Invoke()
+        return $latest
+    }
+
+    $optionId = $Card.Yes.Current.AutomationId
+    $optionName = $Card.Yes.Current.Name
+    $patterns = Get-ControlPatterns $Card
+    if (-not $patterns -or $stopSignal.WaitOne(0) -or $clock.Elapsed.TotalMinutes -ge $Minutes) { return }
+    if (-not $patterns.Selection.Current.IsSelected) { $patterns.Selection.Select() }
+
+    # Antigravity can render a new card after the selection.
+    $latest = Find-ConfirmationCards $Window $Card.Group | Select-Object -First 1
+    if (-not $latest -or $latest.Key -cne $Card.Key -or
+        $latest.Yes.Current.AutomationId -cne $optionId -or $latest.Yes.Current.Name -cne $optionName -or
+        -not $latest.Submit.Current.IsEnabled) { return }
+
+    $patterns = Get-ControlPatterns $latest
+    if (-not $patterns -or -not $patterns.Selection.Current.IsSelected -or
+        $stopSignal.WaitOne(0) -or $clock.Elapsed.TotalMinutes -ge $Minutes) { return }
+
+    $patterns.Submission.Invoke()
+    return $latest
 }
 
 if (-not $Approve) {
-    $window = Get-AntigravityWindow
-    if (-not $window) { Write-Output 'Preview: no single Antigravity window found on this desktop.'; return }
-    $card = Find-UploadCard $window
-    if (-not $card) { Write-Output 'Preview: no matching upload card is visible in Antigravity.'; return }
-    Write-Output "Preview: $($card.Files -join ', ') -> $($card.Destination)"
-    if (Get-ControlPatterns $card) {
-        Write-Output 'Background selection and submit controls are available.'
-    } else {
-        Write-Output 'The card matched, but this window does not expose both background controls.'
+    $windows = @(Get-AntigravityWindows)
+    if (-not $windows.Count) { Write-Output 'Preview: no Antigravity window found on this desktop.'; return }
+    $count = 0
+    foreach ($window in $windows) {
+        foreach ($card in (Find-ActionableCards $window)) {
+            $count++
+            $capability = if (Get-ControlPatterns $card) { 'controls available' } else { 'controls unavailable' }
+            $action = if ($card.Yes) { "$($card.Yes.Current.Name) / $($card.Submit.Current.Name)" }
+                else { 'Carousell upload / Submit' }
+            Write-Output "Preview: $action ($capability)"
+        }
     }
+    if (-not $count) { Write-Output 'Preview: no matching confirmation card is visible in Antigravity.' }
     return
 }
 
 $mutex = [System.Threading.Mutex]::new($false, 'Local\TencentUploadApprover')
 $ownsMutex = $false
 $stopSignal = $null
+$submitted = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
 try {
     try { $ownsMutex = $mutex.WaitOne(0) }
     catch [System.Threading.AbandonedMutexException] { $ownsMutex = $true }
@@ -315,60 +396,38 @@ try {
 
     $stopSignal = [System.Threading.EventWaitHandle]::new(
         $false, [System.Threading.EventResetMode]::ManualReset, $stopEventName)
-    Write-Output "Watching for $Minutes minutes. $projectName"
-    Write-Output 'Upload destinations: Tencent High mode and Etsy draft media.'
-    if ($restrictFiles) {
-        Write-Output ('Approved files: ' + (($pending | Sort-Object) -join ', '))
-    } else {
-        Write-Output 'Filenames are read automatically from single-file and multi-file upload cards.'
-    }
+    Write-Output "Watching chat confirmation cards in all Antigravity windows for $Minutes minutes."
+    if ($restrictFiles) { Write-Output ('Approved files: ' + (($pending | Sort-Object) -join ', ')) }
+
     $clock = [System.Diagnostics.Stopwatch]::StartNew()
     while ($clock.Elapsed.TotalMinutes -lt $Minutes -and (-not $restrictFiles -or $pending.Count) -and
         -not $stopSignal.WaitOne(0)) {
         try {
-            $window = Get-AntigravityWindow
-            $foreground = Get-ForegroundWindowHandle
-            $antigravityHandle = if ($window) { [IntPtr] $window.Current.NativeWindowHandle }
-            if ($window -and $foreground -ne [IntPtr]::Zero -and $foreground -ne $antigravityHandle) {
-                $foregroundElement = [System.Windows.Automation.AutomationElement]::FromHandle($foreground)
-                $foregroundProcess = Get-Process -Id $foregroundElement.Current.ProcessId -ErrorAction SilentlyContinue
-                if (-not $foregroundProcess -or $foregroundProcess.ProcessName -in @('Antigravity', 'LockApp', 'LogonUI')) {
-                    [void] $stopSignal.WaitOne(1000)
-                    continue
-                }
-                $card = Find-UploadCard $window
-                if ($card) {
-                    $patterns = Get-ControlPatterns $card
-                    if ($patterns -and (Get-ForegroundWindowHandle) -eq $foreground -and -not $stopSignal.WaitOne(0)) {
-                        if (-not $patterns.Selection.Current.IsSelected) { $patterns.Selection.Select() }
-                        $afterSelection = Get-ForegroundWindowHandle
-                        if ($afterSelection -eq $antigravityHandle) {
-                            throw 'Antigravity became the foreground window during selection. The watcher stopped before submitting.'
-                        }
-                        $latest = if ($afterSelection -eq $foreground) { Find-UploadCard $window }
-                        if ($latest -and $latest.Key -ceq $card.Key) {
-                            $patterns = Get-ControlPatterns $latest
-                            if ($patterns -and $patterns.Selection.Current.IsSelected -and
-                                $latest.Submit.Current.IsEnabled -and (Get-ForegroundWindowHandle) -eq $foreground -and
-                                -not $stopSignal.WaitOne(0)) {
-                                $patterns.Submission.Invoke()
-                                [void] $submitted.Add($card.Key)
-                                foreach ($name in $card.Files) { [void] $pending.Remove($name) }
-                                Write-Output ('{0:HH:mm:ss} Submitted {1} -> {2}' -f (Get-Date), ($card.Files -join ', '), $card.Destination)
-                                if ((Get-ForegroundWindowHandle) -eq $antigravityHandle) {
-                                    throw 'Antigravity became the foreground window during submission. The watcher stopped.'
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+            $windows = @(Get-AntigravityWindows)
         } catch [System.Windows.Automation.ElementNotAvailableException] {
-            # Antigravity can replace the card while it is being read. The next pass reads a fresh tree.
+            # A window closed during enumeration. Refresh the desktop on the next pass.
+            $windows = @()
+        }
+        foreach ($window in $windows) {
+            try {
+                foreach ($card in (Find-ActionableCards $window)) {
+                    if ($submitted.Contains($card.Key)) { continue }
+                    $latest = Submit-ConfirmationCard $window $card
+                    if (-not $latest) { continue }
+                    [void] $submitted.Add($card.Key)
+                    foreach ($name in $latest.Files) { [void] $pending.Remove($name) }
+                    Write-Output ('{0:HH:mm:ss} Submitted confirmation {1}' -f (Get-Date), $submitted.Count)
+                }
+            } catch [System.Windows.Automation.ElementNotAvailableException] {
+                # Antigravity can replace a card during a render. Read a fresh tree next time.
+            } catch [System.Windows.Automation.ElementNotEnabledException] {
+                # The UI can disable an action between checking and invoking it.
+            }
         }
         [void] $stopSignal.WaitOne(1000)
     }
-    Write-Output "Watch ended. Submitted $($submitted.Count) upload approval(s)."
+
+    Write-Output "Watch ended. Submitted $($submitted.Count) confirmation(s)."
     if ($pending.Count) { Write-Output ('Still pending: ' + (($pending | Sort-Object) -join ', ')) }
 } finally {
     if ($stopSignal) { $stopSignal.Dispose() }
