@@ -5,21 +5,57 @@ param(
     [int] $Minutes = 60,
     [switch] $Approve,
     [switch] $Background,
+    [switch] $Pause,
+    [switch] $Resume,
     [switch] $Stop,
+    [string] $ConfigPath = '',
     [switch] $SelfTest
 )
 
 $ErrorActionPreference = 'Stop'
+$mutexName = 'Local\TencentUploadApprover'
 $stopEventName = 'Local\TencentUploadApproverStop'
+$pauseEventName = 'Local\TencentUploadApproverPaused'
+
+function Set-NamedSignal([string] $Name, [bool] $Signaled) {
+    $handle = $null
+    if ([System.Threading.EventWaitHandle]::TryOpenExisting($Name, [ref] $handle)) {
+        try {
+            if ($Signaled) { [void] $handle.Set() }
+            else { [void] $handle.Reset() }
+            return $true
+        } finally {
+            $handle.Dispose()
+        }
+    }
+    return $false
+}
+
+if ($Pause) {
+    if ($Approve -or $Background -or $Resume -or $Stop -or $SelfTest -or $FileName.Count) {
+        throw 'Use -Pause by itself.'
+    }
+    if (-not (Set-NamedSignal $pauseEventName $true)) {
+        throw 'No active approval watcher is running.'
+    }
+    return
+}
+
+if ($Resume) {
+    if ($Approve -or $Background -or $Pause -or $Stop -or $SelfTest -or $FileName.Count) {
+        throw 'Use -Resume by itself.'
+    }
+    if (-not (Set-NamedSignal $pauseEventName $false)) {
+        throw 'No active approval watcher is running.'
+    }
+    return
+}
 
 if ($Stop) {
-    if ($Approve -or $Background -or $SelfTest -or $FileName.Count) {
+    if ($Approve -or $Background -or $Pause -or $Resume -or $SelfTest -or $FileName.Count) {
         throw 'Use -Stop by itself.'
     }
-    $stopSignal = $null
-    if ([System.Threading.EventWaitHandle]::TryOpenExisting($stopEventName, [ref] $stopSignal)) {
-        try { [void] $stopSignal.Set() }
-        finally { $stopSignal.Dispose() }
+    if (Set-NamedSignal $stopEventName $true) {
         return
     }
 
@@ -39,8 +75,52 @@ $optionPattern = [regex] '\A(?<group>ask-opt-.+)-(?:[1-9][0-9]*|__write_in__)\z'
 $yesPattern = '(?i)\A\s*(?:[0-9]+[.)]?\s+)?yes\b'
 $submitNames = @('Submit', ('Submit ' + [char]0x21B5), ('Submit' + [char]0x21B5))
 $submitPattern = '\ASubmit(?:\s*' + [char]0x21B5 + ')?\z'
+$sqlDangerPattern = '(?i)\b(?:DROP\s+(?:TABLE|DATABASE|SCHEMA|INDEX|VIEW)|DELETE\s+FROM|TRUNCATE\s+TABLE|ALTER\s+TABLE|GRANT\s+|REVOKE\s+|UPDATE\s+[A-Za-z0-9_."`\[\]]+\s+SET\b)|destructive\s+operations'
+
+function Get-ApprovalConfig([string] $Path) {
+    $cfg = [pscustomobject]@{
+        AllowedProjects = @()
+        MaxMinutes      = 60
+    }
+    $resolved = if ($Path) { $Path } else { Join-Path $PSScriptRoot 'approval.config.json' }
+    if (-not (Test-Path -LiteralPath $resolved -PathType Leaf)) {
+        return $cfg
+    }
+    $raw = Get-Content -LiteralPath $resolved -Raw -Encoding UTF8 | ConvertFrom-Json
+    if ($raw.allowedProjects) {
+        $cfg.AllowedProjects = @($raw.allowedProjects | ForEach-Object { ([string]$_).Trim() } | Where-Object { $_ })
+    }
+    if ($raw.maxMinutes -and [int]$raw.maxMinutes -ge 1 -and [int]$raw.maxMinutes -le 60) {
+        $cfg.MaxMinutes = [int]$raw.maxMinutes
+    }
+    return $cfg
+}
+
+function Get-ProjectNameFromTitle([string] $WindowTitle) {
+    if ([string]::IsNullOrWhiteSpace($WindowTitle)) { return '' }
+    $clean = ($WindowTitle -replace '[\r\n\t]+', ' ').Trim()
+    $clean = $clean -replace '\s*[-\u2013\u2014|]\s*(?:Google\s+)?Antigravity.*$', ''
+    return $clean.Trim()
+}
+
+function Test-ProjectAllowed([string] $WindowTitle, [string[]] $AllowedProjects) {
+    if (-not $AllowedProjects -or $AllowedProjects.Count -eq 0) { return $true }
+    $project = Get-ProjectNameFromTitle $WindowTitle
+    if (-not $project) { return $false }
+    foreach ($allowed in $AllowedProjects) {
+        if ($project -ieq $allowed) { return $true }
+    }
+    return $false
+}
+
+function Test-DestructiveSqlLabels([string[]] $Labels) {
+    if (-not $Labels -or $Labels.Count -eq 0) { return $false }
+    $joined = ($Labels -join ' ')
+    return ($joined -match $sqlDangerPattern)
+}
 
 function Find-CardControls($Items, [string] $Group) {
+    $visible = @($Items | Where-Object { -not $_.Current.IsOffscreen })
     $options = @($Items | Where-Object { $_.Current.ControlType -eq $type::RadioButton -and
         $optionPattern.IsMatch($_.Current.AutomationId) })
     $otherOptions = @($options | Where-Object {
@@ -50,14 +130,19 @@ function Find-CardControls($Items, [string] $Group) {
 
     $yesOptions = @($options | Where-Object { $_.Current.IsEnabled -and
         -not $_.Current.IsOffscreen -and $_.Current.Name -match $yesPattern })
-    $buttons = @($Items | Where-Object { $_.Current.ControlType -eq $type::Button -and
-        -not $_.Current.IsOffscreen })
+    $buttons = @($visible | Where-Object { $_.Current.ControlType -eq $type::Button })
     $submit = @($buttons | Where-Object { $_.Current.Name -cmatch $submitPattern })
     if ($yesOptions.Count -eq 0 -or $submit.Count -eq 0) { return }
     if ($submit.Count -gt 1) { return @{ IsBoundary = $true } }
 
     # A second option or the card's Skip button distinguishes the form from a nearby Submit button.
     if ($options.Count -lt 2 -and -not ($buttons | Where-Object { $_.Current.Name -ceq 'Skip' })) { return }
+
+    # Preserve destructive SQL safeguard even on Yes/Submit radio confirmation cards.
+    $labels = @($visible | Where-Object { $_.Current.ControlType -eq $type::Text } |
+        ForEach-Object { ($_.Current.Name -replace '\s*[\r\n]+\s*', ' ').Trim() } |
+        Where-Object { $_ })
+    if (Test-DestructiveSqlLabels $labels) { return @{ IsBoundary = $true } }
 
     $yes = $yesOptions | Where-Object { $_.Current.Name -match '\A\s*(?:[0-9]+[.)]?\s+)?Yes, allow this time\s*\z' } |
         Select-Object -First 1
@@ -94,6 +179,8 @@ function Find-StandaloneUploadControls($Items) {
         ForEach-Object { ($_.Current.Name -replace '\s*[\r\n]+\s*', ' ').Trim() } |
         Where-Object { $_ -and $_ -cne 'Decline' -and $_ -cnotmatch $submitPattern } |
         Select-Object -Unique)
+    if (Test-DestructiveSqlLabels $labels) { return @{ IsBoundary = $true } }
+
     $carousell = 'https://(?:www\.)?carousell\.sg'
     $question = @($labels | Where-Object { $_ -cmatch ('\AAllow upload .* to ' + $carousell + '/?\?\z') })
     $details = @($labels | Where-Object { $_ -cmatch ('\AFiles?: .* To: ' + $carousell + '(?:/\S*)?\z') })
@@ -120,20 +207,21 @@ if ($Background) {
     $arguments = @('-NoProfile', '-NonInteractive', '-File', ('"{0}"' -f $PSCommandPath),
         '-Minutes', [string] $Minutes, '-Approve')
     if ($restrictFiles) { $arguments += @('-FileName', ($pending -join ',')) }
+    if ($ConfigPath) { $arguments += @('-ConfigPath', ('"{0}"' -f $ConfigPath)) }
     $launch = @{
-        FilePath = (Get-Process -Id $PID).Path
-        ArgumentList = $arguments
-        WindowStyle = 'Hidden'
-        PassThru = $true
+        FilePath               = (Get-Process -Id $PID).Path
+        ArgumentList           = $arguments
+        WindowStyle            = 'Hidden'
+        PassThru               = $true
         RedirectStandardOutput = $activityLog
-        RedirectStandardError = $errorLog
+        RedirectStandardError  = $errorLog
     }
     $watcher = Start-Process @launch
     [pscustomobject]@{
-        ProcessId = $watcher.Id
+        ProcessId       = $watcher.Id
         DurationMinutes = $Minutes
-        ActivityLog = $activityLog
-        ErrorLog = $errorLog
+        ActivityLog     = $activityLog
+        ErrorLog        = $errorLog
     }
     return
 }
@@ -144,16 +232,18 @@ $element = [System.Windows.Automation.AutomationElement]
 $type = [System.Windows.Automation.ControlType]
 
 if ($SelfTest) {
-    if ($Approve -or $Background -or $FileName.Count) { throw '-SelfTest only runs the built-in checks.' }
+    if ($Approve -or $Background -or $Pause -or $Resume -or $Stop -or $FileName.Count) {
+        throw '-SelfTest only runs the built-in checks.'
+    }
 
     function New-TestControl($ControlType, [string] $Name, [string] $Id = '', [bool] $Enabled = $true,
         [bool] $Offscreen = $false) {
         [pscustomobject]@{ Current = [pscustomobject]@{
-            ControlType = $ControlType
-            Name = $Name
+            ControlType  = $ControlType
+            Name         = $Name
             AutomationId = $Id
-            IsEnabled = $Enabled
-            IsOffscreen = $Offscreen
+            IsEnabled    = $Enabled
+            IsOffscreen  = $Offscreen
         } }
     }
 
@@ -172,6 +262,14 @@ if ($SelfTest) {
     $yesAlways = New-TestControl $type::RadioButton '3 Yes, always allow' 'ask-opt-carousell-3'
     $alternative = Find-CardControls @($yesAlways, $yes, $no, $submit) 'ask-opt-carousell'
     if ($alternative.Yes -ne $yes) { throw 'The one-time Yes should take precedence.' }
+
+    # Destructive SQL must be rejected on both Yes/Submit radio cards AND standalone cards.
+    $sqlDrop = New-TestControl $type::Text 'Run SQL: DROP TABLE users;'
+    $sqlUpdate = New-TestControl $type::Text 'Run SQL: UPDATE accounts SET role = ''admin'';'
+    if ((Find-CardControls @($yes, $no, $submit, $sqlDrop) 'ask-opt-carousell').Yes -or
+        (Find-CardControls @($yes, $no, $submit, $sqlUpdate) 'ask-opt-carousell').Yes) {
+        throw 'Destructive SQL must be rejected even on Yes/Submit radio cards.'
+    }
 
     $text = New-TestControl $type::Text 'Yes, allow this time'
     $yesterday = New-TestControl $type::RadioButton 'Yesterday' 'ask-opt-carousell-1'
@@ -210,8 +308,8 @@ if ($SelfTest) {
     $sqlWarning = New-TestControl $type::Text 'This SQL includes destructive operations (DROP, DELETE, TRUNCATE or UPDATE without WHERE).'
     $wrongDomain = New-TestControl $type::Text ($details.Replace('carousell.sg', 'carousell.sg.example.com'))
     $disabledSubmit = New-TestControl $type::Button 'Submit' '' $false
-    if ((Find-StandaloneUploadControls @($plainSubmit, $decline, $sqlWarning)) -or
-        (Find-StandaloneUploadControls ($standaloneItems + $sqlWarning)) -or
+    if ((Find-StandaloneUploadControls @($plainSubmit, $decline, $sqlWarning)).Submit -or
+        (Find-StandaloneUploadControls ($standaloneItems + $sqlWarning)).Submit -or
         (Find-StandaloneUploadControls @($plainSubmit, $decline, $uploadQuestion, $wrongDomain)) -or
         (Find-StandaloneUploadControls @($disabledSubmit, $decline, $uploadQuestion, $uploadDetails)) -or
         (Find-StandaloneUploadControls ($standaloneItems + $submit)).Submit -or
@@ -219,9 +317,19 @@ if ($SelfTest) {
         throw 'A destructive, unrelated, disabled, ambiguous, or radio-option card should not match as a standalone upload.'
     }
 
-    Write-Output 'Passed: Yes/Submit cards, optional file filtering, standalone Carousell uploads, and rejection of standalone destructive or ambiguous cards.'
+    # Optional project filter checks
+    if (-not (Test-ProjectAllowed 'my-game - Antigravity' @()) -or
+        -not (Test-ProjectAllowed 'my-game - Google Antigravity' @('my-game')) -or
+        (Test-ProjectAllowed 'other-repo - Google Antigravity' @('my-game'))) {
+        throw 'Optional allowedProjects filter failed.'
+    }
+
+    Write-Output 'Passed: instant Yes/Submit approval, Carousell uploads, destructive SQL safeguards (radio + standalone), and optional project filter.'
     return
 }
+
+$config = Get-ApprovalConfig $ConfigPath
+if ($Minutes -gt $config.MaxMinutes) { $Minutes = $config.MaxMinutes }
 
 $scope = [System.Windows.Automation.TreeScope]::Descendants
 $radioCondition = [System.Windows.Automation.PropertyCondition]::new(
@@ -248,7 +356,8 @@ function Get-AntigravityWindows {
     foreach ($process in $processes) {
         $handle = $process.MainWindowHandle
         if ($handle -ne [IntPtr]::Zero -and $seen.Add($handle)) {
-            $element::FromHandle($handle)
+            $win = $element::FromHandle($handle)
+            if (Test-ProjectAllowed $win.Current.Name $config.AllowedProjects) { $win }
         }
     }
     # Antigravity can open additional chat windows under the same process.
@@ -257,7 +366,9 @@ function Get-AntigravityWindows {
     foreach ($window in $root.FindAll([System.Windows.Automation.TreeScope]::Children, $any)) {
         if ($window.Current.ProcessId -notin $processIds) { continue }
         $handle = [IntPtr] $window.Current.NativeWindowHandle
-        if ($handle -ne [IntPtr]::Zero -and $seen.Add($handle)) { $window }
+        if ($handle -ne [IntPtr]::Zero -and $seen.Add($handle)) {
+            if (Test-ProjectAllowed $window.Current.Name $config.AllowedProjects) { $window }
+        }
     }
 }
 
@@ -288,10 +399,10 @@ function Find-ConfirmationCards($Window, [string] $OnlyGroup = '') {
             }
 
             [pscustomobject]@{
-                Group = $group
-                Key = "$windowHandle/$group"
-                Files = $files
-                Yes = $controls.Yes
+                Group  = $group
+                Key    = "$windowHandle/$group"
+                Files  = $files
+                Yes    = $controls.Yes
                 Submit = $controls.Submit
             }
             break
@@ -320,11 +431,11 @@ function Get-StandaloneUploadCard($Window, $Submit) {
         if ($restrictFiles -and ($controls.Files | Where-Object { -not $pending.Contains($_) })) { return }
 
         $runtimeId = $Submit.GetRuntimeId() -join '.'
-        $key = "$($Window.Current.NativeWindowHandle)/upload/$runtimeId`n$($controls.Question)`n$($controls.Details)"
+        $key = "$($Window.Current.NativeWindowHandle)/upload/$runtimeId/$($controls.Files.Count)"
         return [pscustomobject]@{
-            Key = $key
-            Files = $controls.Files
-            Yes = $null
+            Key    = $key
+            Files  = $controls.Files
+            Yes    = $null
             Submit = $Submit
         }
     }
@@ -338,11 +449,13 @@ function Find-ActionableCards($Window) {
 }
 
 function Submit-ConfirmationCard($Window, $Card) {
+    if ($stopSignal.WaitOne(0) -or $pauseSignal.WaitOne(0) -or $clock.Elapsed.TotalMinutes -ge $Minutes) { return }
+
     if (-not $Card.Yes) {
         $latest = Get-StandaloneUploadCard $Window $Card.Submit
         if (-not $latest -or $latest.Key -cne $Card.Key) { return }
         $patterns = Get-ControlPatterns $latest
-        if (-not $patterns -or $stopSignal.WaitOne(0) -or $clock.Elapsed.TotalMinutes -ge $Minutes) { return }
+        if (-not $patterns -or $stopSignal.WaitOne(0) -or $pauseSignal.WaitOne(0) -or $clock.Elapsed.TotalMinutes -ge $Minutes) { return }
 
         $patterns.Submission.Invoke()
         return $latest
@@ -351,7 +464,7 @@ function Submit-ConfirmationCard($Window, $Card) {
     $optionId = $Card.Yes.Current.AutomationId
     $optionName = $Card.Yes.Current.Name
     $patterns = Get-ControlPatterns $Card
-    if (-not $patterns -or $stopSignal.WaitOne(0) -or $clock.Elapsed.TotalMinutes -ge $Minutes) { return }
+    if (-not $patterns -or $stopSignal.WaitOne(0) -or $pauseSignal.WaitOne(0) -or $clock.Elapsed.TotalMinutes -ge $Minutes) { return }
     if (-not $patterns.Selection.Current.IsSelected) { $patterns.Selection.Select() }
 
     # Antigravity can render a new card after the selection.
@@ -362,7 +475,7 @@ function Submit-ConfirmationCard($Window, $Card) {
 
     $patterns = Get-ControlPatterns $latest
     if (-not $patterns -or -not $patterns.Selection.Current.IsSelected -or
-        $stopSignal.WaitOne(0) -or $clock.Elapsed.TotalMinutes -ge $Minutes) { return }
+        $stopSignal.WaitOne(0) -or $pauseSignal.WaitOne(0) -or $clock.Elapsed.TotalMinutes -ge $Minutes) { return }
 
     $patterns.Submission.Invoke()
     return $latest
@@ -385,9 +498,10 @@ if (-not $Approve) {
     return
 }
 
-$mutex = [System.Threading.Mutex]::new($false, 'Local\TencentUploadApprover')
+$mutex = [System.Threading.Mutex]::new($false, $mutexName)
 $ownsMutex = $false
 $stopSignal = $null
+$pauseSignal = $null
 $submitted = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
 try {
     try { $ownsMutex = $mutex.WaitOne(0) }
@@ -396,21 +510,29 @@ try {
 
     $stopSignal = [System.Threading.EventWaitHandle]::new(
         $false, [System.Threading.EventResetMode]::ManualReset, $stopEventName)
-    Write-Output "Watching chat confirmation cards in all Antigravity windows for $Minutes minutes."
-    if ($restrictFiles) { Write-Output ('Approved files: ' + (($pending | Sort-Object) -join ', ')) }
+    $pauseSignal = [System.Threading.EventWaitHandle]::new(
+        $false, [System.Threading.EventResetMode]::ManualReset, $pauseEventName)
+
+    Write-Output "Watching chat confirmation cards in Antigravity for $Minutes minutes."
+    if ($restrictFiles) { Write-Output "Approved file filter active ($($pending.Count) file(s))." }
 
     $clock = [System.Diagnostics.Stopwatch]::StartNew()
     while ($clock.Elapsed.TotalMinutes -lt $Minutes -and (-not $restrictFiles -or $pending.Count) -and
         -not $stopSignal.WaitOne(0)) {
+        if ($pauseSignal.WaitOne(0)) {
+            [void] $stopSignal.WaitOne(500)
+            continue
+        }
         try {
             $windows = @(Get-AntigravityWindows)
         } catch [System.Windows.Automation.ElementNotAvailableException] {
-            # A window closed during enumeration. Refresh the desktop on the next pass.
             $windows = @()
         }
         foreach ($window in $windows) {
+            if ($stopSignal.WaitOne(0) -or $pauseSignal.WaitOne(0)) { break }
             try {
                 foreach ($card in (Find-ActionableCards $window)) {
+                    if ($stopSignal.WaitOne(0) -or $pauseSignal.WaitOne(0)) { break }
                     if ($submitted.Contains($card.Key)) { continue }
                     $latest = Submit-ConfirmationCard $window $card
                     if (-not $latest) { continue }
@@ -428,8 +550,8 @@ try {
     }
 
     Write-Output "Watch ended. Submitted $($submitted.Count) confirmation(s)."
-    if ($pending.Count) { Write-Output ('Still pending: ' + (($pending | Sort-Object) -join ', ')) }
 } finally {
+    if ($pauseSignal) { $pauseSignal.Dispose() }
     if ($stopSignal) { $stopSignal.Dispose() }
     if ($ownsMutex) { $mutex.ReleaseMutex() }
     $mutex.Dispose()
