@@ -1,0 +1,9 @@
+{
+  "mode": "notify_only",
+  "autoSubmit": false,
+  "requireHumanApproval": true,
+  "redactLogs": true,
+  "notifyOnPending": true,
+  "pollIntervalSeconds": 2,
+  "maxMinutes": 60
+}

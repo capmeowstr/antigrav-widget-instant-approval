@@ -1,63 +1,55 @@
-# Anti-Gravity Approval
+# Antigravity Review Notifier
 
-A Windows switch for automatically submitting supported confirmations in the Google Antigravity desktop app.
+A Windows notification and review widget for monitoring pending confirmation cards in the Google Antigravity desktop app.
 
-## What it approves
+> **Security notice:** Automatic UI clicking and submission have been removed. This utility **never** selects options or clicks **Submit**. Use Antigravity's native permissions UI to review and explicitly approve uploads, SQL operations, commands, and unknown prompts.
 
-The watcher matches a confirmation card with a **Yes** option and a **Submit** button. It checks the displayed chats across open Antigravity windows in any project, including when another app is in front. If a card offers **Yes, allow this time**, the watcher chooses it first.
+## What it does
 
-The watcher also clicks a standalone **Submit** on a Carousell upload card when the card shows **Decline**, the listed filenames agree, and both labels specify Carousell. Destructive SQL prompts with **Decline** and **Submit** require manual review.
-
-Open a chat so Antigravity displays its pending cards. The watcher uses the controls Antigravity exposes to Windows accessibility.
+- Watches open Antigravity windows and reports pending confirmation cards with **project name**, **operation type** (`Upload`, `Destructive SQL`, `Confirmation`, or `Unknown (Ambiguous)`), and a **sanitized context summary**.
+- Preserves destructive SQL safeguards (`DROP`, `DELETE`, `TRUNCATE`, `UPDATE` without `WHERE`) and flags uploads and unknown/ambiguous controls for explicit human review.
+- Redacts sensitive prompt text, query strings, and raw SQL from logs and status snapshots.
+- Provides a visible **Pause / Resume** control to mute notifications without closing the widget.
 
 ## Setup
 
-You'll need Windows PowerShell 5.1 and the Antigravity desktop app installed in its default per-user location.
+Requires Windows PowerShell 5.1 and the Antigravity desktop app installed in its default per-user location.
 
-1. Clone this repository into a permanent folder with `git clone https://github.com/capmeowstr/antigrav-widget-instant-approval.git`.
-2. Double-click **Open-Anti-Gravity-Approval.cmd** to open the widget. For desktop access, create a shortcut to that file.
-3. Click **OFF** to turn automatic approvals **ON** when you're ready.
+1. Clone this repository into a permanent folder.
+2. Optionally copy `approval.config.example.json` to `approval.config.json` (gitignored) to adjust `pollIntervalSeconds`, `maxMinutes`, or `notifyOnPending`. Security invariants (`autoSubmit: false`, `requireHumanApproval: true`, `redactLogs: true`) are always enforced.
+3. Double-click **Open-Anti-Gravity-Approval.cmd** to open the floating widget.
 
-To update an existing installation, turn the widget **OFF**, close it, and run `git pull --ff-only` in the checkout. Then reopen the widget from the same shortcut.
-
-### Use the switch
+### Widget controls
 
 | Button | What happens |
 | --- | --- |
-| **OFF** | Click to start approving supported cards for 60 minutes. |
-| **ON** | Click to stop future auto-approvals. |
-| **×** | Close the widget. The current approval session continues until you stop it or it expires. |
-
-You can drag the widget to a different spot on your screen.
+| **Watch / Stop** | Starts or stops the notify-only background watcher (up to 60 minutes). |
+| **Pause / Resume** | Pauses or resumes pending-prompt notifications while keeping the watcher active. |
+| **×** | Closes the widget window. |
 
 ## PowerShell controls
 
-Run these from the folder containing the scripts.
+Run from the repository folder:
 
 ```powershell
-# Preview matching cards without submitting them
+# Preview pending cards without submitting anything
 .\Start-TencentUploadApprover.ps1
 
-# Start or stop the watcher without opening the widget
-.\Start-TencentUploadApprover.ps1 -Approve -Background
+# Start, pause, resume, or stop the notify-only watcher
+.\Start-TencentUploadApprover.ps1 -Watch -Background
+.\Start-TencentUploadApprover.ps1 -Pause
+.\Start-TencentUploadApprover.ps1 -Resume
 .\Start-TencentUploadApprover.ps1 -Stop
 
-# Print ON or OFF
+# Print WATCHING, PAUSED, OFF, or UNAVAILABLE
 .\Show-UploadApprovalStatus.ps1 -Check
 ```
 
-The background start command prints paths to its activity and error logs. Each `Submitted confirmation` entry records one submission.
-
-## If a card stays open
-
-- Check that the widget shows **ON** and that Antigravity is displaying the chat with the pending card.
-- Run the preview command with the card visible to see whether the watcher can identify its controls.
-
-## Check the scripts
+## Self-tests
 
 ```powershell
 .\Start-TencentUploadApprover.ps1 -SelfTest
 .\Show-UploadApprovalStatus.ps1 -SelfTest
 ```
 
-The self-tests use simulated inputs and leave live approvals untouched.
+The self-tests simulate ambiguous controls, multiple windows, uploads, destructive SQL prompts, log redaction, and paused operation, and assert that zero automatic submissions occur.

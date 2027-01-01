@@ -1,1 +1,3 @@
 /approval.config.json
+*.log
+*.tmp
